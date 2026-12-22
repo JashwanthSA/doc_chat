@@ -22,6 +22,8 @@ doc_chat is a local-first RAG (Retrieval-Augmented Generation) CLI tool that let
 
 Everything runs locally (embeddings, vector DB) except the LLM calls which go through LiteLLM to your chosen provider.
 
+**Note:** PPTX files are processed via a Windows-only pipeline that renders slides using PowerPoint (comtypes) and leverages a vision LLM for slide understanding, unlike other document types which use standard Docling-based parsing.
+
 ---
 
 ## Key Technologies
@@ -144,10 +146,9 @@ Both `/ingest` and `/ingest-all` support:
 #### Examples
 
 ```
-doc_chat ❯ /ingest raw/company-policy.pdf
+doc_chat ❯ /ingest raw/paper.pdf --index-name papers
 doc_chat ❯ /ingest raw/presentation.pptx --describe-images no
 doc_chat ❯ /ingest-all raw/ --output-path chunks --describe-images yes
-doc_chat ❯ /ingest raw/paper.pdf --index-name papers
 ```
 
 ### Chats
