@@ -1,16 +1,32 @@
 import os
-import uuid
 from dotenv import load_dotenv
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
-from langchain_core.runnables import RunnableGenerator
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_litellm import ChatLiteLLM
-from ingest import get_chromadb_collection
+from ingest import get_chromadb_index, DEFAULT_INDEX
 
 load_dotenv()
 
-# In-memory session store
-_sessions: dict[str, list] = {}
+OUTPUT_SCHEMA = {
+    "title": "ChatOutput",
+    "description": "Assistant reply and refreshed conversation memory",
+    "type": "object",
+    "properties": {
+        "response": {
+            "type": "string",
+            "description": "The assistant's answer to the user query",
+        },
+        "memory": {
+            "type": "string",
+            "description": (
+                "Refreshed conversation memory as bullet points. "
+                "Replace the prior memory with a consolidated version — do not append blindly. "
+                "Concise facts worth retaining, not a transcript."
+            ),
+        },
+    },
+    "required": ["response", "memory"],
+    "additionalProperties": False
+}
 
 SYSTEM_PROMPT = """You are a helpful document assistant. Answer questions based on the provided context from the user's documents.
 
@@ -20,109 +36,76 @@ Rules:
 - Be concise and direct.
 - If the user asks something conversational (greetings, etc.), respond naturally without requiring context.
 
+You must also return an updated conversation memory that REPLACES the existing memory.
+Memory rules:
+- Bullet points only (e.g. "- Fact one.\\n- Fact two.")
+- Concise representation of information worth retaining — NOT a conversation transcript
+- Consolidate and refresh using existing memory + this exchange; do not append blindly
+- Drop stale or redundant points
+
+Existing conversation memory:
+{memory}
+
 Context from documents:
 {context}"""
 
 
 def get_llm(model: str | None = None, **kwargs):
-    """Create a LiteLLM chat model. Model can be any LiteLLM-supported model string."""
     model = model or os.getenv("LITELLM_MODEL", "gpt-4o")
-    return ChatLiteLLM(model=model, streaming=True, **kwargs)
+    return ChatLiteLLM(model=model, **kwargs)
 
-
-def retrieve(query: str, n_results: int = 5) -> list[dict]:
-    """Query ChromaDB and return top-k relevant chunks with metadata."""
-    collection = get_chromadb_collection()
-    if collection.count() == 0:
+def retrieve(query: str, index_name: str = DEFAULT_INDEX, n_results: int = 5) -> list[dict]:
+    index = get_chromadb_index(index_name)
+    if index.count() == 0:
         return []
-    results = collection.query(query_texts=[query], n_results=min(n_results, collection.count()))
-    docs = []
-    for i in range(len(results['ids'][0])):
-        docs.append({
-            'id': results['ids'][0][i],
-            'document': results['documents'][0][i],
-            'metadata': results['metadatas'][0][i],
-            'distance': results['distances'][0][i] if results.get('distances') else None
-        })
-    return docs
-
+    results = index.query(query_texts=[query], n_results=min(n_results, index.count()))
+    return [
+        {
+            "id": results["ids"][0][i],
+            "document": results["documents"][0][i],
+            "metadata": results["metadatas"][0][i],
+            "distance": results["distances"][0][i] if results.get("distances") else None,
+        }
+        for i in range(len(results["ids"][0]))
+    ]
 
 def format_context(docs: list[dict]) -> str:
-    """Format retrieved documents into a context string for the LLM."""
     if not docs:
         return "No relevant documents found."
     parts = []
-    for i, doc in enumerate(docs, 1):
-        meta = doc['metadata']
-        source = meta.get('source_filename', 'unknown')
-        page = meta.get('page_number', '?')
-        parts.append(f"[Source: {source}, Page {page}]\n{doc['document']}")
+    for doc in docs:
+        meta = doc["metadata"]
+        parts.append(
+            f"[Source: {meta.get('source_filename', 'unknown')}, Page {meta.get('page_number', '?')}]\n{doc['document']}"
+        )
     return "\n\n---\n\n".join(parts)
 
+async def query_rag(
+    question: str,
+    index_name: str,
+    memory: str,
+    model: str | None = None,
+    n_results: int = 5,
+) -> dict:
+    """Single LLM call returning {"response", "memory", "sources"}. Memory is replaced, not appended."""
+    docs = retrieve(question, index_name=index_name, n_results=n_results)
+    sources = [
+        {
+            "source_filename": d["metadata"].get("source_filename", "unknown"),
+            "page_number": d["metadata"].get("page_number", "?"),
+            "distance": d.get("distance"),
+        }
+        for d in docs
+    ]
 
-def get_session_history(session_id: str) -> list:
-    """Get or create message history for a session."""
-    if session_id not in _sessions:
-        _sessions[session_id] = []
-    return _sessions[session_id]
-
-
-def clear_session(session_id: str):
-    """Clear the message history for a session."""
-    _sessions.pop(session_id, None)
-
-
-def new_session_id() -> str:
-    return str(uuid.uuid4())
-
-
-async def query_stream(question: str, session_id: str, model: str | None = None, n_results: int = 5):
-    """
-    Async generator that yields (event_type, data) tuples.
-    event_type: 'sources' | 'token' | 'done' | 'error'
-    """
-    try:
-        # Retrieve relevant documents
-        docs = retrieve(question, n_results=n_results)
-        source_info = []
-        for doc in docs:
-            meta = doc['metadata']
-            source_info.append({
-                'source_filename': meta.get('source_filename', 'unknown'),
-                'page_number': meta.get('page_number', '?'),
-                'distance': doc.get('distance')
-            })
-        yield ('sources', source_info)
-
-        # Build context
-        context = format_context(docs)
-
-        # Get session history
-        history = get_session_history(session_id)
-
-        # Build messages
-        messages = [SystemMessage(content=SYSTEM_PROMPT.format(context=context))]
-        messages.extend(history)
-        messages.append(HumanMessage(content=question))
-
-        # Stream response
-        llm = get_llm(model=model)
-        full_response = ""
-        async for chunk in llm.astream(messages):
-            token = chunk.content
-            if token:
-                full_response += token
-                yield ('token', token)
-
-        # Update session history
-        history.append(HumanMessage(content=question))
-        history.append(AIMessage(content=full_response))
-
-        # Keep history manageable (last 20 messages = 10 turns)
-        if len(history) > 20:
-            _sessions[session_id] = history[-20:]
-
-        yield ('done', full_response)
-
-    except Exception as e:
-        yield ('error', str(e))
+    prompt = SYSTEM_PROMPT.format(
+        memory=memory.strip() or "(empty)",
+        context=format_context(docs),
+    )
+    llm = get_llm(model=model).with_structured_output(OUTPUT_SCHEMA)
+    result = await llm.ainvoke([SystemMessage(content=prompt), HumanMessage(content=question)])
+    return {
+        "response": result["response"],
+        "memory": result["memory"],
+        "sources": sources,
+    }

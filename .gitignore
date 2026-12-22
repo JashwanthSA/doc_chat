@@ -12,6 +12,9 @@ wheels/
 # ChromaDB persistent storage
 .chroma/
 
+# Conversation memory
+doc_chat_memory.json
+
 # Generated chunks
 chunks/
 
